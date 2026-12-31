@@ -25,12 +25,14 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 class AudioCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
     @Volatile private var isRecording = false
+    @Volatile private var pendingFileName: String? = null
     private var recordThread: Thread? = null
 
     private val sampleRate = 44100
@@ -40,6 +42,7 @@ class AudioCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                pendingFileName = intent.getStringExtra(EXTRA_FILE_NAME)
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -55,6 +58,9 @@ class AudioCaptureService : Service() {
                 }
             }
             ACTION_STOP -> {
+                intent.getStringExtra(EXTRA_FILE_NAME)?.let { name ->
+                    if (name.isNotBlank()) pendingFileName = name
+                }
                 stopPlaybackCapture()
                 stopSelf()
             }
@@ -71,7 +77,7 @@ class AudioCaptureService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("အတွင်းသံ ဖမ်းယူနေပါသည်")
             .setContentText("ရပ်ရန် အက်ပ်ထဲပြန်ဝင်ပြီး Stop နှိပ်ပါ")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_launcher)
             .build()
 
         startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -113,13 +119,14 @@ class AudioCaptureService : Service() {
                     pcmData.write(buffer, 0, read)
                 }
             }
-            saveWavToMusic(pcmData.toByteArray())
+            val trimmed = trimSilence(pcmData.toByteArray())
+            saveWavToMusic(trimmed)
         }
     }
 
     private fun stopPlaybackCapture() {
         isRecording = false
-        recordThread?.join(1500)
+        recordThread?.join(2000)
         audioRecord?.stop()
         audioRecord?.release()
         audioRecord = null
@@ -127,8 +134,46 @@ class AudioCaptureService : Service() {
         mediaProjection = null
     }
 
+    private fun trimSilence(pcmBytes: ByteArray): ByteArray {
+        val frameSize = channelCount * (bitsPerSample / 8)
+        val totalFrames = pcmBytes.size / frameSize
+        if (totalFrames == 0) return pcmBytes
+
+        val threshold = 320
+        val paddingFrames = (sampleRate * 0.15).toInt()
+        val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        var firstSound = -1
+        var lastSound = -1
+
+        for (frame in 0 until totalFrames) {
+            val offset = frame * frameSize
+            val left = abs(buf.getShort(offset).toInt())
+            val right = abs(buf.getShort(offset + 2).toInt())
+            if (left > threshold || right > threshold) {
+                if (firstSound == -1) firstSound = frame
+                lastSound = frame
+            }
+        }
+
+        if (firstSound == -1 || lastSound <= firstSound) return pcmBytes
+
+        val startFrame = (firstSound - paddingFrames).coerceAtLeast(0)
+        val endFrame = (lastSound + paddingFrames).coerceAtMost(totalFrames - 1)
+        val startByte = startFrame * frameSize
+        val endByte = (endFrame + 1) * frameSize
+        return pcmBytes.copyOfRange(startByte, endByte)
+    }
+
+    private fun buildSafeFileName(): String {
+        val raw = pendingFileName?.trim().orEmpty()
+        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        val base = if (cleaned.isNotEmpty()) cleaned else "captured_${System.currentTimeMillis()}"
+        return if (base.endsWith(".wav", ignoreCase = true)) base else "$base.wav"
+    }
+
     private fun saveWavToMusic(pcmBytes: ByteArray) {
-        val fileName = "captured_${System.currentTimeMillis()}.wav"
+        val fileName = buildSafeFileName()
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
@@ -170,5 +215,6 @@ class AudioCaptureService : Service() {
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
         const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
+        const val EXTRA_FILE_NAME = "EXTRA_FILE_NAME"
     }
 }
